@@ -36,7 +36,7 @@ using namespace ::testing;
 using namespace bluetooth::vap;
 
 extern std::atomic<int> num_async_tasks;
-extern bluetooth::common::MessageLoopThread message_loop_thread;
+bluetooth::common::MessageLoopThread* get_main_thread();
 void init_message_loop_thread();
 void cleanup_message_loop_thread();
 
@@ -98,7 +98,10 @@ protected:
     MockCsisClient::SetMockInstanceForTesting(&mock_csis_client_);
     test_address_ = RawAddress::FromString("11:22:33:44:55:66").value();
 
-    // GetVapServer() will create an instance if it's null
+    StartServer();
+  }
+
+  void StartServer() {
     EXPECT_CALL(mock_gatt_server_interface_, AppRegister(_, _, _))
             .WillOnce(DoAll(testing::SaveArg<1>(&captured_gatt_callback_), Return(1)));
 
@@ -119,11 +122,15 @@ protected:
     SyncOnMainLoop();
   }
 
-  void TearDown() override {
+  void StopServer() {
     captured_gatt_callback_->p_conn_cb(1, test_address_, 1, false, GATT_CONN_OK, BT_TRANSPORT_LE);
     EXPECT_CALL(mock_gatt_server_interface_, AppDeregister(1));
     GetVapServer()->Cleanup();
     SyncOnMainLoop();
+  }
+
+  void TearDown() override {
+    StopServer();
     gatt::SetMockBtaGattServerInterface(nullptr);
     bluetooth::manager::SetMockBtmInterface(nullptr);
     MockCsisClient::SetMockInstanceForTesting(nullptr);
@@ -131,7 +138,7 @@ protected:
   }
 
   void SyncOnMainLoop() {
-    if (message_loop_thread.IsRunningOnSameThread()) {
+    if (::get_main_thread()->IsRunningOnSameThread()) {
       return;
     }
     while (num_async_tasks > 0) {
@@ -146,6 +153,41 @@ protected:
   NiceMock<MockCsisClient> mock_csis_client_;
   MockVapServerCallbacks mock_callbacks_;
 };
+
+TEST_F(VapServerTest, cleanup_releases_server_and_ignores_late_gatt_request) {
+  std::weak_ptr<VapServer> server = GetVapServer();
+  StopServer();
+  EXPECT_TRUE(server.expired());
+
+  EXPECT_CALL(mock_gatt_server_interface_, SendRsp(_, _, _, _)).Times(0);
+  captured_gatt_callback_->p_req_cb->read_characteristic_cb(
+          1, 1, test_address_, GetCharacteristicHandle(::vap::uuid::kVaNameCharacteristic), 0, false);
+
+  StartServer();
+}
+
+TEST_F(VapServerTest, retained_server_cannot_modify_or_clean_up_replacement) {
+  auto retired = GetVapServer();
+  StopServer();
+  StartServer();
+  auto current = GetVapServer();
+  ASSERT_NE(retired, current);
+
+  current->SetCcid(12);
+  retired->SetCcid(37);
+  retired->Cleanup();
+  retired->Initialize(&mock_callbacks_);
+  SyncOnMainLoop();
+  EXPECT_EQ(current, GetVapServer());
+
+  EXPECT_CALL(mock_gatt_server_interface_, SendRsp(1, 1, GATT_SUCCESS, _))
+          .WillOnce([](tCONN_ID, uint32_t, tGATT_STATUS, std::unique_ptr<tGATTS_RSP> rsp) {
+            EXPECT_EQ(rsp->attr_value.len, 1);
+            EXPECT_EQ(rsp->attr_value.value[0], 12);
+          });
+  captured_gatt_callback_->p_req_cb->read_characteristic_cb(
+          1, 1, test_address_, GetCharacteristicHandle(::vap::uuid::kVaCcidCharacteristic), 0, false);
+}
 
 TEST_F(VapServerTest, init) {
   GetVapServer()->SetVaName("TestVa");

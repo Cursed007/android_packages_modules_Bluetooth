@@ -21,8 +21,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "bluetooth/types/address.h"
@@ -53,12 +56,19 @@ using bluetooth::stack::tGATT_REQ_CBACK;
 namespace {
 
 class VapServerImpl;
-VapServerImpl* instance;
+std::mutex instance_mutex;
+std::shared_ptr<VapServerImpl> instance;
+
+std::shared_ptr<VapServerImpl> GetCurrentInstance() {
+  std::lock_guard lock(instance_mutex);
+  return instance;
+}
 
 static uint8_t kVapCcid = 0;
 static uint8_t kVaSupportedFeatures = 0;
 
-class VapServerImpl : public bluetooth::vap::VapServer {
+class VapServerImpl : public bluetooth::vap::VapServer,
+                      public std::enable_shared_from_this<VapServerImpl> {
 public:
   struct VapCharacteristic {
     bluetooth::Uuid uuid_;
@@ -81,18 +91,17 @@ public:
   };
 
   void Initialize(bluetooth::vap::VapServerCallbacks* callbacks) override {
-    do_in_main_thread(
-            base::BindOnce(&VapServerImpl::do_initialize, base::Unretained(this), callbacks));
+    PostIfCurrent(&VapServerImpl::do_initialize, callbacks);
   }
 
   static void OnGattConnStatic(tGATT_IF /*server_if*/, const RawAddress& remote_bda,
                                tCONN_ID conn_id, bool connected, tGATT_DISCONN_REASON /*reason*/,
                                tBT_TRANSPORT transport) {
-    if (instance) {
+    if (auto server = GetCurrentInstance()) {
       if (connected) {
-        instance->OnGattConnect(remote_bda, conn_id, transport);
+        server->OnGattConnect(remote_bda, conn_id, transport);
       } else {
-        instance->OnGattDisconnect(remote_bda, conn_id);
+        server->OnGattDisconnect(remote_bda, conn_id);
       }
     }
   }
@@ -100,8 +109,8 @@ public:
   static void OnGattReadCharacteristicStatic(tCONN_ID conn_id, uint32_t trans_id,
                                              const RawAddress& remote_bda, uint16_t handle,
                                              uint16_t offset, bool is_long) {
-    if (instance) {
-      instance->OnReadCharacteristic(conn_id, trans_id, remote_bda, handle, offset, is_long);
+    if (auto server = GetCurrentInstance()) {
+      server->OnReadCharacteristic(conn_id, trans_id, remote_bda, handle, offset, is_long);
     }
   }
 
@@ -109,17 +118,17 @@ public:
                                               const RawAddress& remote_bda, uint16_t handle,
                                               uint16_t offset, bool need_rsp, bool is_prep,
                                               uint8_t* value, uint16_t len) {
-    if (instance) {
-      instance->OnWriteCharacteristic(conn_id, trans_id, remote_bda, handle, offset, need_rsp,
-                                      is_prep, value, len);
+    if (auto server = GetCurrentInstance()) {
+      server->OnWriteCharacteristic(conn_id, trans_id, remote_bda, handle, offset, need_rsp,
+                                    is_prep, value, len);
     }
   }
 
   static void OnGattReadDescriptorStatic(tCONN_ID conn_id, uint32_t trans_id,
                                          const RawAddress& remote_bda, uint16_t handle,
                                          uint16_t offset, bool is_long) {
-    if (instance) {
-      instance->OnReadDescriptor(conn_id, trans_id, remote_bda, handle, offset, is_long);
+    if (auto server = GetCurrentInstance()) {
+      server->OnReadDescriptor(conn_id, trans_id, remote_bda, handle, offset, is_long);
     }
   }
 
@@ -127,15 +136,15 @@ public:
                                           const RawAddress& remote_bda, uint16_t handle,
                                           uint16_t offset, bool need_rsp, bool is_prep,
                                           uint8_t* value, uint16_t len) {
-    if (instance) {
-      instance->OnWriteDescriptor(conn_id, trans_id, remote_bda, handle, offset, need_rsp, is_prep,
-                                  value, len);
+    if (auto server = GetCurrentInstance()) {
+      server->OnWriteDescriptor(conn_id, trans_id, remote_bda, handle, offset, need_rsp, is_prep,
+                                value, len);
     }
   }
 
   static void OnGattMtuChangedStatic(tCONN_ID conn_id, const RawAddress& remote_bda, uint16_t mtu) {
-    if (instance) {
-      instance->OnGattMtuChanged(conn_id, remote_bda, mtu);
+    if (auto server = GetCurrentInstance()) {
+      server->OnGattMtuChanged(conn_id, remote_bda, mtu);
     }
   }
 
@@ -259,13 +268,13 @@ public:
   }
 
   void Cleanup() override {
-    do_in_main_thread(base::BindOnce(&VapServerImpl::do_cleanup, base::Unretained(this)));
+    PostIfCurrent(&VapServerImpl::do_cleanup);
   }
 
   void do_cleanup() {
-    if (!instance) {
-      log::error("Not initialized");
-      return;
+    {
+      std::lock_guard lock(instance_mutex);
+      instance.reset();
     }
 
     if (server_if_) {
@@ -278,7 +287,6 @@ public:
     va_session_state_ = VaSessionState::VA_SESSION_UNAVAILABLE;
     server_if_ = 0;
 
-    instance = nullptr;
     log::info("cleanup done");
   }
 
@@ -313,14 +321,11 @@ public:
      SetVaSessionState(static_cast<VaSessionState>(va_session_state));
    }
 
-   void SetCcid(int ccid) {
-    do_in_main_thread(base::BindOnce(&VapServerImpl::set_ccid, base::Unretained(this), ccid));
-  }
+  void SetCcid(int ccid) override { PostIfCurrent(&VapServerImpl::set_ccid, ccid); }
 
-   void SetVaName(std::string va_name) {
-     do_in_main_thread(
-         base::BindOnce(&VapServerImpl::set_va_name, base::Unretained(this), va_name));
-   }
+  void SetVaName(std::string va_name) override {
+    PostIfCurrent(&VapServerImpl::set_va_name, std::move(va_name));
+  }
 
    void NotifyVaSessionInitialized(RawAddress bda) {
      bool is_success = true;
@@ -859,6 +864,18 @@ public:
    }
 
  private:
+  template <typename Method, typename... Args>
+  void PostIfCurrent(Method operation, Args... values) {
+    do_in_main_thread(base::BindOnce(
+            [](std::weak_ptr<VapServerImpl> target, Method method, Args... args) {
+              auto server = target.lock();
+              if (server && server == GetCurrentInstance()) {
+                std::invoke(method, *server, std::move(args)...);
+              }
+            },
+            weak_from_this(), operation, std::move(values)...));
+  }
+
    bluetooth::Uuid app_uuid_;
    uint16_t server_if_;
    // A map to associate characteristics with handles
@@ -872,9 +889,10 @@ public:
 
  }  // namespace
 
- bluetooth::vap::VapServer* bluetooth::vap::GetVapServer() {
-   if (instance == nullptr) {
-     instance = new VapServerImpl();
-   }
-   return instance;
- }
+std::shared_ptr<bluetooth::vap::VapServer> bluetooth::vap::GetVapServer() {
+  std::lock_guard lock(instance_mutex);
+  if (!instance) {
+    instance = std::make_shared<VapServerImpl>();
+  }
+  return instance;
+}

@@ -31,11 +31,8 @@
  namespace bluetooth {
  namespace vap {
 
- VapServer* GetVapServer() {
-   static MockVapServer* instance = nullptr;
-   if (instance == nullptr) {
-     instance = new MockVapServer();
-   }
+ std::shared_ptr<VapServer> GetVapServer() {
+   static const auto instance = std::make_shared<MockVapServer>();
    return instance;
  }
 
