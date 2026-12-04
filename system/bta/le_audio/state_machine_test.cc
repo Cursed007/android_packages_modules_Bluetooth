@@ -39,6 +39,7 @@
 #include "mock_codec_manager.h"
 #include "mock_csis_client.h"
 #include "mock_test_sync_main_handler.h"
+#include "osi/include/properties.h"
 #include "stack/include/bt_types.h"
 #include "stack/mock/mock_stack_btm_interface.h"
 #include "stack/mock/mock_stack_btm_iso.h"
@@ -229,6 +230,7 @@ protected:
   uint8_t ase_id_last_assigned = types::ase::kAseIdInvalid;
   uint8_t additional_snk_ases = 0;
   uint8_t additional_src_ases = 0;
+  std::optional<types::DataPathConfiguration> test_provider_data_path_;
   uint8_t channel_count_ = kLeAudioCodecChannelCountSingleChannel;
   uint8_t codec_frame_blocks_per_sdu_ = 1;
   uint16_t sample_freq_ = codec_specific::kCapSamplingFrequency16000Hz |
@@ -784,6 +786,14 @@ protected:
                                 configs.end());
                       }
                       auto config = provider(requirements, &configs);
+                      if (config && test_provider_data_path_) {
+                        for (auto* ases : {&config->confs.sink, &config->confs.source}) {
+                          for (auto& ase : *ases) {
+                            ase.data_path_configuration = *test_provider_data_path_;
+                          }
+                        }
+                      }
+
 
                       /* Inject SDU Interval if needed */
                       if (test_remote_sink_sdu_config_.inject_sdu_interval) {
@@ -6028,6 +6038,76 @@ TEST_F(StateMachineTest, testRemoveDataPathWhenSingleBudDisconnectsOnGattTimeout
 
   Mock::VerifyAndClearExpectations(mock_iso_manager_);
 }
+
+struct UnicastIsoPathCase {
+  types::CodecLocation location;
+  bool connac3_uart;
+  uint8_t expected_id;
+  bool provider_override = false;
+};
+
+class UnicastIsoPathTest : public StateMachineTestBase,
+                           public ::testing::WithParamInterface<UnicastIsoPathCase> {
+  static constexpr char kProperty[] = "bluetooth.leaudio.offload.connac3_uart.enabled";
+
+  void SetUp() override {
+    osi_property_set_bool(kProperty, GetParam().connac3_uart);
+    ConfigCodecManagerMock(GetParam().location);
+    if (GetParam().provider_override) {
+      ON_CALL(*mock_codec_manager_, IsUsingCodecExtensibility()).WillByDefault(Return(true));
+      test_provider_data_path_ = types::DataPathConfiguration{
+              .dataPathId = GetParam().expected_id,
+              .dataPathConfig = {0xba},
+              .isoDataPathConfig = {
+                      .codecId = {bluetooth::hci::kIsoCodingFormatTransparent, 0, 0},
+                      .controllerDelayUs = 1000,
+                      .configuration = {0xad}}};
+    }
+    AudioSetConfigurationProvider::Initialize(GetParam().location);
+    StateMachineTestBase::SetUp();
+  }
+
+  void TearDown() override {
+    StateMachineTestBase::TearDown();
+    osi_property_set_bool(kProperty, false);
+  }
+};
+
+TEST_P(UnicastIsoPathTest, SetsUpBothConversationalDirections) {
+  const auto context = kContextTypeConversational;
+  auto* group = PrepareSingleTestDeviceGroup(4, context);
+  PrepareConfigureCodecHandler(group);
+  PrepareConfigureQosHandler(group);
+  PrepareEnableHandler(group);
+  PrepareReceiverStartReadyHandler(group);
+
+  for (uint8_t dir : {bluetooth::hci::iso_manager::kIsoDataPathDirectionIn,
+                      bluetooth::hci::iso_manager::kIsoDataPathDirectionOut}) {
+    EXPECT_CALL(*mock_iso_manager_, SetupIsoDataPath(_, ::testing::Truly(
+            [dir, test_case = GetParam()](const auto& p) {
+              return p.data_path_dir == dir && p.data_path_id == test_case.expected_id &&
+                     p.codec_id_format == bluetooth::hci::kIsoCodingFormatTransparent &&
+                     p.codec_id_company == 0 && p.codec_id_vendor == 0 &&
+                     p.controller_delay == (test_case.provider_override ? 1000u : 0u) &&
+                     p.codec_conf == (test_case.provider_override ? std::vector<uint8_t>{0xad}
+                                                                  : std::vector<uint8_t>{});
+            }))).Times(1);
+  }
+  InjectInitialIdleNotification(group);
+  StartStream_onMainloop(group, context,
+                         {.sink = types::AudioContexts(context),
+                          .source = types::AudioContexts(context)});
+  EXPECT_EQ(group->GetState(), types::AseState::BTA_LE_AUDIO_ASE_STATE_STREAMING);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+        ControllerPaths, UnicastIsoPathTest,
+        ::testing::Values(UnicastIsoPathCase{types::CodecLocation::ADSP, true, 3},
+                          UnicastIsoPathCase{types::CodecLocation::ADSP, false, 1},
+                          UnicastIsoPathCase{types::CodecLocation::HOST, true, 0},
+                          UnicastIsoPathCase{types::CodecLocation::HOST, false, 0},
+                          UnicastIsoPathCase{types::CodecLocation::ADSP, true, 7, true},
+                          UnicastIsoPathCase{types::CodecLocation::ADSP, true, 1, true}));
 
 TEST_F(StateMachineTestAdsp, testConfigureDataPathForAdsp) {
   const auto context_type = kContextTypeRingtone;

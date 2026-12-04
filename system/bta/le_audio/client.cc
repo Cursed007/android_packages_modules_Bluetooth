@@ -240,7 +240,6 @@ LeAudioSinkAudioHalClient::Callbacks* audioSourceReceiver;
 LeAudioGroupStateMachine::Callbacks* stateMachineCallbacks;
 DeviceGroupsCallbacks* device_group_callbacks;
 LeAudioIsoDataCallback* iso_data_callback;
-IsoManagerCallbacks* iso_manager_callbacks;
 
 /*
  * Coordinatet Set Identification Profile (CSIP) based on CSIP 1.0
@@ -288,7 +287,7 @@ public:
 
   LeAudioClientImpl(bluetooth::le_audio::LeAudioClientCallbacks* callbacks,
                     LeAudioGroupStateMachine::Callbacks* state_machine_callbacks,
-                    base::OnceClosure initCb, IsoManagerCallbacks* iso_manager_callbacks)
+                    base::OnceClosure initCb, const IsoManagerCallbacks& iso_manager_callbacks)
       : gatt_if_(0),
         callbacks_(callbacks),
         active_group_id_(bluetooth::groups::kGroupUnknown),
@@ -309,7 +308,7 @@ public:
         suspend_timeout_(alarm_new("LeAudioSuspendTimeout")),
         reconfiguration_timeout_(alarm_new("LeAudioReconfigurationTimeout")),
         disable_timer_(alarm_new("LeAudioDisableTimer")) {
-    iso_client_handle_ = IsoManager::GetInstance()->RegisterCallbacks(*iso_manager_callbacks);
+    iso_client_handle_ = IsoManager::GetInstance()->RegisterCallbacks(iso_manager_callbacks);
     LeAudioGroupStateMachine::Initialize(state_machine_callbacks, iso_client_handle_);
     groupStateMachine_ = LeAudioGroupStateMachine::Get();
 
@@ -427,18 +426,20 @@ public:
       audio_hal_is_capable_to_send_empty_metadata_ = false;
     }
 
-    if (!audio_hal_is_capable_to_send_empty_metadata_) {
-      std::vector<record_track_metadata_v7> empty_tracks = {};
-      audioContextTypeManager_->SetDecodingSessionMetadata(empty_tracks);
+    /* Sink resume cancels this timeout. Once it expires, the recording direction is
+     * no longer needed even if a HAL which previously sent empty metadata drops it
+     * when this recording closes.
+     */
+    std::vector<record_track_metadata_v7> empty_tracks = {};
+    audioContextTypeManager_->SetDecodingSessionMetadata(empty_tracks);
 
-      if (group) {
-        log::debug("Reconfigure after VBC close, group_id: {}", active_group_id_);
-        auto [_, remote_metadata] = audioContextTypeManager_->GetAudioContextsForTheGroup(
-                group, get_remote_directions_for_context_type_manager(
-                               bluetooth::le_audio::types::kLeAudioDirectionSink));
-        // Note in the config we are having remote directions, this is why it is oposite.
-        UpdateSinkLocalMetadataContextTypes(remote_metadata.source);
-      }
+    if (group) {
+      log::debug("Reconfigure after VBC close, group_id: {}", active_group_id_);
+      auto [_, remote_metadata] = audioContextTypeManager_->GetAudioContextsForTheGroup(
+              group, get_remote_directions_for_context_type_manager(
+                             bluetooth::le_audio::types::kLeAudioDirectionSink));
+      // Note in the config we are having remote directions, this is why it is oposite.
+      UpdateSinkLocalMetadataContextTypes(remote_metadata.source);
     }
 
     if (IsInVoipCall()) {
@@ -4468,9 +4469,13 @@ public:
       if (sw_enc_left || sw_enc_right) {
         log::warn("The encoder instance should have been already released.");
       }
+      // A call can finish while the group is reconfiguring. Use the sink configuration
+      // selected for this stream, which may already differ from the session's cached context.
+      const auto encoder_config =
+              bluetooth::le_audio::utils::GetAudioSessionCodecConfigFromAudioSetConfiguration(
+                      *stream_conf->conf, bluetooth::le_audio::types::kLeAudioDirectionSink);
       sw_enc_left = bluetooth::le_audio::CodecInterface::CreateInstance(stream_conf->codec_id);
-      auto codec_status =
-              sw_enc_left->InitEncoder(audio_framework_source_config, current_encoder_config_);
+      auto codec_status = sw_enc_left->InitEncoder(audio_framework_source_config, encoder_config);
       if (codec_status != bluetooth::le_audio::CodecInterface::Status::STATUS_OK) {
         log::error("Left channel codec setup failed with err: {}", codec_status);
         groupStateMachine_->StopStream(group);
@@ -4478,8 +4483,7 @@ public:
       }
 
       sw_enc_right = bluetooth::le_audio::CodecInterface::CreateInstance(stream_conf->codec_id);
-      codec_status =
-              sw_enc_right->InitEncoder(audio_framework_source_config, current_encoder_config_);
+      codec_status = sw_enc_right->InitEncoder(audio_framework_source_config, encoder_config);
       if (codec_status != bluetooth::le_audio::CodecInterface::Status::STATUS_OK) {
         log::error("Right channel codec setup failed with err: {}", codec_status);
         groupStateMachine_->StopStream(group);
@@ -4992,7 +4996,7 @@ public:
     auto upcoming_configuration_context_type = configuration_context_type_;
 
     /* Get configuration context type from the audioContextTypeManager only when it is unknown */
-    auto [new_context_type, _] = audioContextTypeManager_->GetAudioContextsForTheGroup(
+    auto [new_context_type, remote_metadata] = audioContextTypeManager_->GetAudioContextsForTheGroup(
             group, get_remote_directions_for_context_type_manager(
                            bluetooth::le_audio::types::kLeAudioDirectionSink));
     upcoming_configuration_context_type = new_context_type;
@@ -5020,6 +5024,25 @@ public:
               ToString(upcoming_configuration_context_type));
       CancelLocalAudioSourceStreamingRequest();
       return;
+    }
+
+    // Playback metadata can change to MEDIA while the reconfiguration guard is holding a
+    // conversational stream. Some peers advertise MEDIA only after that stream is released.
+    if (configuration_context_type_ == LeAudioContextType::CONVERSATIONAL &&
+        upcoming_configuration_context_type == LeAudioContextType::MEDIA &&
+        audio_receiver_state_ == AudioState::IDLE && !IsInVoipOrRegularCall() &&
+        !group->IsInTransition() &&
+        !audioContextTypeManager_->IsAnyMetadataSet(
+                bluetooth::le_audio::types::kLeAudioDirectionSink)) {
+      if (group->IsStreaming()) {
+        CancelLocalAudioSourceStreamingRequest();
+        GroupStop(group->group_id_);
+        return;
+      }
+      if (remote_metadata.sink.test(LeAudioContextType::MEDIA)) {
+        // Refresh the host encoder before resuming with the media codec configuration.
+        UpdateConfigAndCheckIfReconfigurationIsNeeded(group, upcoming_configuration_context_type);
+      }
     }
 
     /* Check if the device resume is allowed */
@@ -7408,8 +7431,8 @@ void LeAudioClient::Initialize(
   stateMachineCallbacks = &stateMachineCallbacksImpl;
   device_group_callbacks = &deviceGroupsCallbacksImpl;
 
-  iso_manager_callbacks = new IsoManagerCallbacks();
-  iso_manager_callbacks->cig_callbacks = &stateMachineHciCallbacksImpl;
+  IsoManagerCallbacks iso_manager_callbacks{};
+  iso_manager_callbacks.cig_callbacks = &stateMachineHciCallbacksImpl;
 
   instance = new LeAudioClientImpl(callbacks_, stateMachineCallbacks, std::move(initCb),
                                    iso_manager_callbacks);

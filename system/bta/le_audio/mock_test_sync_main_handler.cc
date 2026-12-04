@@ -21,17 +21,17 @@
 #include <log/log.h>
 
 #include <atomic>
+#include <memory>
 #include <vector>
 
 #include "btif_status.h"
 
-bluetooth::common::MessageLoopThread message_loop_thread(
-        "test message loop", bluetooth::os::Thread::Priority::REAL_TIME);
+static std::unique_ptr<bluetooth::common::MessageLoopThread> message_loop_thread;
 
 std::atomic<int> num_async_tasks;
 std::vector<base::OnceClosure> pending_tasks_;
 
-bluetooth::common::MessageLoopThread* get_main_thread() { return &message_loop_thread; }
+bluetooth::common::MessageLoopThread* get_main_thread() { return message_loop_thread.get(); }
 std::mutex sync_mtx;
 std::condition_variable sync_cv;
 
@@ -41,7 +41,7 @@ BtStatus do_in_main_thread(base::OnceClosure task) {
   // Wrap the task with a counter. This counter is incremented when the task is posted
   // and decremented when the task is executed. This allows `SyncOnMainLoop` to
   // wait until all tasks posted to the main thread have completed.
-  if (!message_loop_thread.DoInThread(base::BindOnce(
+  if (!message_loop_thread || !message_loop_thread->DoInThread(base::BindOnce(
               [](base::OnceClosure task) {
                 std::move(task).Run();
 
@@ -61,17 +61,23 @@ BtStatus do_in_main_thread(base::OnceClosure task) {
 
 void init_message_loop_thread() {
   num_async_tasks = 0;
-  message_loop_thread.StartUp();
-  if (!message_loop_thread.IsRunning()) {
+  message_loop_thread = std::make_unique<bluetooth::common::MessageLoopThread>(
+          "test message loop", bluetooth::os::Thread::Priority::REAL_TIME);
+  message_loop_thread->StartUp();
+  if (!message_loop_thread->IsRunning()) {
     FAIL() << "unable to create message loop thread.";
   }
 
-  if (!message_loop_thread.EnableRealTimeScheduling()) {
+  if (!message_loop_thread->EnableRealTimeScheduling()) {
     bluetooth::log::error("Unable to set real time scheduling");
   }
 }
 
-void cleanup_message_loop_thread() { message_loop_thread.ShutDown(); }
+void cleanup_message_loop_thread() {
+  // Join pending tasks before releasing the loop they may use to enqueue more work.
+  message_loop_thread->ShutDown();
+  message_loop_thread.reset();
+}
 
 void SyncOnMainLoop() {
   // This method blocks the calling thread until all tasks currently scheduled
@@ -79,7 +85,7 @@ void SyncOnMainLoop() {
   // methods that might only wait for a specific task or the current task to complete,
   // this ensures that the entire queue of pending asynchronous tasks is empty.
   // WARNING: Not tested with Timers pushing periodic tasks to the main loop
-  if (message_loop_thread.IsRunningOnSameThread()) {
+  if (message_loop_thread && message_loop_thread->IsRunningOnSameThread()) {
     bluetooth::log::warn("Tried syncing on the main loop from the main loop thread.");
     return;
   }

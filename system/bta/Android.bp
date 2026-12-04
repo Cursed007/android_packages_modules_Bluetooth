@@ -28,6 +28,14 @@ cc_defaults {
     header_libs: ["libbluetooth_headers"],
 }
 
+cc_defaults {
+    name: "fluoride_le_audio_lc3_defaults",
+    cflags: select(soong_config_variable("bluetooth_module", "leaudio_lc3_default_bit"), {
+        any @ flag_val: ["-DBLE_LC3_DEFAULT_BIT=" + flag_val],
+        default: ["-DBLE_LC3_DEFAULT_BIT=16"],
+    }),
+}
+
 filegroup {
     name: "BtaDmSources",
     srcs: [
@@ -59,7 +67,7 @@ filegroup {
 
 cc_library_static {
     name: "libbt-bta",
-    defaults: ["fluoride_bta_defaults"],
+    defaults: ["fluoride_le_audio_lc3_defaults", "fluoride_bta_defaults"],
     srcs: [
         ":BtaDmSources",
         "ag/bta_ag_act.cc",
@@ -183,10 +191,7 @@ cc_library_static {
     cflags: [
         /* we export all classes, so change default visibility, instead of having EXPORT_SYMBOL on each class*/
         "-fvisibility=default",
-    ] + select(soong_config_variable("bluetooth_module", "leaudio_lc3_default_bit"), {
-        any @ flag_val: ["-DBLE_LC3_DEFAULT_BIT=" + flag_val],
-        default: ["-DBLE_LC3_DEFAULT_BIT=16"],
-    }),
+    ],
     static_libs: [
         "android.hardware.audio.common@5.0",
         "android.hardware.bluetooth.audio@2.0",
@@ -859,6 +864,7 @@ cc_test {
     name: "bluetooth_le_audio_codec_manager_test",
     test_suites: ["general-tests"],
     defaults: [
+        "fluoride_le_audio_lc3_defaults",
         "aconfig_lib_cc_shared_link.defaults",
         "fluoride_defaults",
         "mts_defaults",
@@ -942,6 +948,7 @@ cc_test {
     name: "bluetooth_le_audio_test",
     test_suites: ["general-tests"],
     defaults: [
+        "fluoride_le_audio_lc3_defaults",
         "fluoride_defaults",
         "mts_defaults",
     ],
@@ -1050,6 +1057,7 @@ cc_test {
     name: "bluetooth_le_audio_client_test",
     test_suites: ["general-tests"],
     defaults: [
+        "fluoride_le_audio_lc3_defaults",
         "fluoride_bta_defaults",
         "mts_defaults",
     ],
@@ -1271,6 +1279,7 @@ cc_test {
     name: "bluetooth_test_broadcaster_state_machine",
     test_suites: ["general-tests"],
     defaults: [
+        "fluoride_le_audio_lc3_defaults",
         "aconfig_lib_cc_shared_link.defaults",
         "fluoride_bta_defaults",
         "mts_defaults",
@@ -1337,6 +1346,7 @@ cc_test {
     name: "bluetooth_test_broadcaster",
     test_suites: ["general-tests"],
     defaults: [
+        "fluoride_le_audio_lc3_defaults",
         "aconfig_lib_cc_shared_link.defaults",
         "fluoride_bta_defaults",
         "mts_defaults",
@@ -1810,6 +1820,7 @@ cc_test {
     name: "bluetooth_le_audio_server_test",
     test_suites: ["general-tests"],
     defaults: [
+        "fluoride_le_audio_lc3_defaults",
         "fluoride_bta_defaults",
         "mts_defaults",
     ],

@@ -103,6 +103,7 @@ public:
     local_decoding_context_types_.clear();
 
     if (sink_metadata.empty()) {
+      updateVoipState();
       log::verbose("Clear decoding metadata.");
       return;
     }
