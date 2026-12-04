@@ -619,6 +619,11 @@ size_t BluetoothAudioSourceClientInterface::WriteAudioData(const uint8_t* p_buf,
         break;
       }
       total_written += avail_to_write;
+    } else if (GetTransportInstance()->GetSessionType() ==
+               SessionType::LE_AUDIO_SOFTWARE_DECODING_DATAPATH) {
+      // LE capture runs on bt_main_thread. A stalled audio consumer must not
+      // delay control/teardown tasks; report the bytes accepted so far instead.
+      break;
     } else if (timeout_ms >= kDefaultDataWritePollIntervalMs) {
       std::this_thread::sleep_for(std::chrono::milliseconds(kDefaultDataWritePollIntervalMs));
       timeout_ms -= kDefaultDataWritePollIntervalMs;
