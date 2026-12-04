@@ -19,8 +19,6 @@
 #include "common/message_loop_thread.h"
 #include "stack/include/main_thread.h"
 
-extern bluetooth::common::MessageLoopThread message_loop_thread;
-
 bluetooth::common::MessageLoopThread* get_main_thread();
 void init_message_loop_thread(void);
 void cleanup_message_loop_thread(void);

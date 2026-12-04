@@ -2070,6 +2070,19 @@ private:
             "direction: " + loghex(param.data_path_dir) + ", codecId: " +
                     ToString(ase->data_path_configuration.isoDataPathConfig.codecId));
 
+    // Connac3 UART keeps the controller-wide Configure Data Path at the platform default.
+    // Its offloaded LC3 CISes select a separate transport in LE Setup ISO Data Path.
+    constexpr uint8_t kConnac3UartIsoDataPath = 3;
+    if (osi_property_get_bool("bluetooth.leaudio.offload.connac3_uart.enabled", false) &&
+        CodecManager::GetInstance()->GetCodecLocation() == le_audio::types::CodecLocation::ADSP &&
+        !CodecManager::GetInstance()->IsUsingCodecExtensibility() &&
+        ase->codec_config.id.coding_format == le_audio::types::kLeAudioCodingFormatLC3 &&
+        ase->data_path_configuration.isoDataPathConfig.isTransparent &&
+        param.codec_id_format == hci::kIsoCodingFormatTransparent &&
+        param.data_path_id == hci::iso_manager::kIsoDataPathPlatformDefault) {
+      param.data_path_id = kConnac3UartIsoDataPath;
+    }
+
     set_ase_data_path(leAudioDevice->address_, ase, DataPathState::CONFIGURING);
     IsoManager::GetInstance()->SetupIsoDataPath(ase->cis_conn_hdl, std::move(param));
   }

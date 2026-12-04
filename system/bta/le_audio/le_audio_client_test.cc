@@ -35,6 +35,7 @@
 #include "btif_status.h"
 #include "btif_storage_mock.h"
 #include "btm_api_mock.h"
+#include "audio_context_type_manager.h"
 #include "common/le_conn_params.h"
 #include "common/message_loop_thread.h"
 #include "fake_osi.h"
@@ -123,16 +124,54 @@ extern "C" const char* __asan_default_options() { return "detect_container_overf
 
 std::atomic<int> num_async_tasks;
 std::atomic<int> num_delayed_tasks;
-bluetooth::common::MessageLoopThread message_loop_thread(
-        "test message loop", bluetooth::os::Thread::Priority::REAL_TIME);
-bluetooth::common::MessageLoopThread delayed_message_loop_thread("test delayed message loop");
-bluetooth::common::MessageLoopThread* get_main_thread() { return &message_loop_thread; }
+class LeAudioClientTestEnvironment : public ::testing::Environment {
+public:
+  void SetUp() override {
+    message_loop_thread_ = std::make_unique<bluetooth::common::MessageLoopThread>(
+            "test message loop", bluetooth::os::Thread::Priority::REAL_TIME);
+    delayed_message_loop_thread_ = std::make_unique<bluetooth::common::MessageLoopThread>(
+            "test delayed message loop");
+  }
+
+  void TearDown() override {
+    // Destroy the loop objects before the generated test flag provider is torn down.
+    if (message_loop_thread_ != nullptr) {
+      message_loop_thread_->ShutDown();
+      message_loop_thread_.reset();
+    }
+    if (delayed_message_loop_thread_ != nullptr) {
+      delayed_message_loop_thread_->ShutDown();
+      delayed_message_loop_thread_.reset();
+    }
+  }
+
+  bluetooth::common::MessageLoopThread* GetMainThread() const {
+    return message_loop_thread_.get();
+  }
+
+  bluetooth::common::MessageLoopThread* GetDelayedThread() const {
+    return delayed_message_loop_thread_.get();
+  }
+
+private:
+  std::unique_ptr<bluetooth::common::MessageLoopThread> message_loop_thread_;
+  std::unique_ptr<bluetooth::common::MessageLoopThread> delayed_message_loop_thread_;
+};
+
+static auto* const message_loop_test_environment =
+        static_cast<LeAudioClientTestEnvironment*>(::testing::AddGlobalTestEnvironment(
+                new LeAudioClientTestEnvironment()));
+
+bluetooth::common::MessageLoopThread* get_main_thread() {
+  return message_loop_test_environment->GetMainThread();
+}
+
+static bluetooth::common::MessageLoopThread* get_delayed_message_loop_thread() {
+  return message_loop_test_environment->GetDelayedThread();
+}
 std::vector<base::OnceClosure> pending_tasks_;
 std::vector<base::OnceClosure> pending_delayed_tasks_;
 bool hold_delayed_tasks = false;
-testing::MockFunction<void(const RawAddress& bd_addr, uint8_t tx_phys, uint8_t rx_phys,
-                           uint16_t phy_options)>
-        leConnectionSetPhyMock;
 
 void init_message_loop_thread();
 void cleanup_message_loop_thread();
@@ -140,7 +179,7 @@ void cleanup_message_loop_thread();
 BtStatus do_in_main_thread(base::OnceClosure task) {
   // Wrap the task with task counter so we could later know if there are
   // any callbacks scheduled and we should wait before performing some actions
-  if (!message_loop_thread.DoInThread(base::BindOnce(
+  if (!::get_main_thread()->DoInThread(base::BindOnce(
               [](base::OnceClosure task, std::atomic<int>& num_async_tasks) {
                 std::move(task).Run();
                 num_async_tasks--;
@@ -168,7 +207,7 @@ BtStatus do_in_main_thread_delayed(base::OnceClosure task, std::chrono::microsec
 
 static void execute_delayed_tasks() {
   for (auto& task : pending_delayed_tasks_) {
-    if (!delayed_message_loop_thread.DoInThread(base::BindOnce(
+    if (!get_delayed_message_loop_thread()->DoInThread(base::BindOnce(
                 [](base::OnceClosure task, std::atomic<int>& num_delayed_tasks) {
                   std::move(task).Run();
                   num_delayed_tasks--;
@@ -184,31 +223,31 @@ static void execute_delayed_tasks() {
 
 void init_message_loop_thread() {
   num_async_tasks = 0;
-  message_loop_thread.StartUp();
-  if (!message_loop_thread.IsRunning()) {
+  ::get_main_thread()->StartUp();
+  if (!::get_main_thread()->IsRunning()) {
     FAIL() << "unable to create message loop thread.";
   }
 
-  if (!message_loop_thread.EnableRealTimeScheduling()) {
+  if (!::get_main_thread()->EnableRealTimeScheduling()) {
     bluetooth::log::error("Unable to set real time scheduling");
   }
 }
 
 static void init_delayed_message_loop_thread() {
   num_delayed_tasks = 0;
-  message_loop_thread.StartUp();
-  if (!message_loop_thread.IsRunning()) {
+  ::get_main_thread()->StartUp();
+  if (!::get_main_thread()->IsRunning()) {
     FAIL() << "unable to create delayed message loop thread.";
   }
 
-  if (!message_loop_thread.EnableRealTimeScheduling()) {
+  if (!::get_main_thread()->EnableRealTimeScheduling()) {
     bluetooth::log::error("Unable to set real time scheduling");
   }
 }
 
-void cleanup_message_loop_thread() { message_loop_thread.ShutDown(); }
+void cleanup_message_loop_thread() { ::get_main_thread()->ShutDown(); }
 
-static void cleanup_delayed_message_loop_thread() { delayed_message_loop_thread.ShutDown(); }
+static void cleanup_delayed_message_loop_thread() { get_delayed_message_loop_thread()->ShutDown(); }
 
 const tBLE_BD_ADDR BTM_Sec_GetAddressWithType(const RawAddress& bd_addr) {
   return tBLE_BD_ADDR{.type = BLE_ADDR_PUBLIC, .bda = bd_addr};
@@ -1728,7 +1767,7 @@ protected:
     bluetooth::testing::stack::l2cap::set_interface(&mock_stack_l2cap_interface_);
 
     test::mock::stack_le_connection::leConnectionSetPhy.body =
-            [](const RawAddress& bd_addr, uint8_t tx_phys, uint8_t rx_phys, uint16_t phy_options) {
+            [this](const RawAddress& bd_addr, uint8_t tx_phys, uint8_t rx_phys, uint16_t phy_options) {
               leConnectionSetPhyMock.Call(bd_addr, tx_phys, rx_phys, phy_options);
             };
 
@@ -2011,7 +2050,7 @@ protected:
   void SyncOnMainLoop() {
     // Wait for the main loop to flush
     // WARNING: Not tested with Timers pushing periodic tasks to the main loop
-    if (message_loop_thread.IsRunningOnSameThread()) {
+    if (::get_main_thread()->IsRunningOnSameThread()) {
       log::warn("Tried syncing on the main loop from inside the main loop thread.");
       return;
     }
@@ -2361,6 +2400,10 @@ protected:
     ASSERT_NE(unicast_source_hal_cb_, nullptr);
 
     UpdateLocalSourceMetadata(usage, content_type, reconfigure_existing_stream);
+    if (reconfigure_existing_stream) {
+      // The HAL resumes after the state machine reports reconfiguration complete.
+      SyncOnMainLoop();
+    }
     UpdateLocalSinkMetadata(audio_source);
 
     LocalAudioSourceResume(expected_resume_confirmation);
@@ -3117,6 +3160,9 @@ protected:
   bluetooth::groups::DeviceGroupsCallbacks* group_callbacks_ = nullptr;
   NiceMock<MockLeAudioGroupStateMachine> mock_state_machine_;
 
+  ::testing::MockFunction<void(const RawAddress& bd_addr, uint8_t tx_phys, uint8_t rx_phys,
+                             uint16_t phy_options)>
+          leConnectionSetPhyMock;
   NiceMock<MockFunction<void()>> mock_storage_load;
   NiceMock<MockFunction<bool()>> mock_hal_2_1_verifier;
 
@@ -13105,6 +13151,182 @@ TEST_F(UnicastTestCsis, MediaContextRemovedFromAvailableContextsAfterSoundEffect
   InjectConnectedEvent(test_address_1, conn_id_1);
   SyncOnMainLoop();
   Mock::VerifyAndClearExpectations(&mock_state_machine_);
+}
+
+TEST_F(UnicastTest, EmptyRecordingMetadataClearsVoipWithoutPlaybackUpdate) {
+  auto manager = AudioContextTypeManager::Get();
+  std::vector<record_track_metadata_v7> recording(1);
+  recording.front().base.source = AUDIO_SOURCE_VOICE_COMMUNICATION;
+  manager->SetDecodingSessionMetadata(recording);
+
+  std::vector<playback_track_metadata_v7> playback(1);
+  playback.front().base.usage = AUDIO_USAGE_MEDIA;
+  playback.front().base.content_type = AUDIO_CONTENT_TYPE_MUSIC;
+  manager->SetEncodingSessionMetadata(playback);
+  ASSERT_TRUE(manager->IsInVoip());
+
+  // No later playback metadata update may be needed to leave the voice scenario.
+  manager->SetDecodingSessionMetadata({});
+  EXPECT_FALSE(manager->IsInVoip());
+}
+
+TEST_F(UnicastTest, EmptyRecordingMetadataPreservesVoicePlayback) {
+  auto manager = AudioContextTypeManager::Get();
+  std::vector<record_track_metadata_v7> recording(1);
+  recording.front().base.source = AUDIO_SOURCE_VOICE_COMMUNICATION;
+  manager->SetDecodingSessionMetadata(recording);
+
+  std::vector<playback_track_metadata_v7> playback(1);
+  playback.front().base.usage = AUDIO_USAGE_VOICE_COMMUNICATION;
+  playback.front().base.content_type = AUDIO_CONTENT_TYPE_SPEECH;
+  manager->SetEncodingSessionMetadata(playback);
+  manager->SetDecodingSessionMetadata({});
+  EXPECT_TRUE(manager->IsInVoip());
+}
+
+TEST_F(UnicastTest, EmptyRecordingMetadataPreservesAnActualCall) {
+  auto manager = AudioContextTypeManager::Get();
+  manager->SetInCall(true);
+  manager->SetDecodingSessionMetadata({});
+  EXPECT_TRUE(manager->IsInCall());
+}
+
+TEST_F(UnicastTest, VoiceBackChannelTimeoutClearsDroppedRecordingMetadata) {
+  const RawAddress test_address0 = GetTestAddress(0);
+  int group_id = bluetooth::groups::kGroupUnknown;
+  SetSampleDatabaseEarbudsValid(1, test_address0, codec_spec_conf::kLeAudioLocationStereo,
+                                codec_spec_conf::kLeAudioLocationFrontLeft, default_channel_cnt,
+                                default_channel_cnt, 0x0024, false /*add_csis*/, true /*add_cas*/,
+                                true /*add_pacs*/, default_ase_cnt /*add_ascs_cnt*/, 1 /*set_size*/,
+                                0 /*rank*/);
+  EXPECT_CALL(mock_audio_hal_client_callbacks_,
+              OnConnectionState(ConnectionState::CONNECTED, test_address0)).Times(1);
+  EXPECT_CALL(mock_audio_hal_client_callbacks_,
+              OnGroupNodeStatus(test_address0, _, GroupNodeStatus::ADDED))
+          .WillOnce(DoAll(SaveArg<1>(&group_id)));
+  ConnectLeAudio(test_address0);
+  ASSERT_NE(group_id, bluetooth::groups::kGroupUnknown);
+  EXPECT_CALL(*mock_le_audio_source_hal_client_, Start(_, _, _)).Times(1);
+  EXPECT_CALL(*mock_le_audio_sink_hal_client_, Start(_, _, _)).Times(1);
+  LeAudioClient::Get()->GroupSetActive(group_id);
+  SyncOnMainLoop();
+
+  EXPECT_CALL(mock_state_machine_,
+              StartStream(_, LeAudioContextType::CONVERSATIONAL, _, _)).Times(AtLeast(1));
+  StartStreaming(AUDIO_USAGE_VOICE_COMMUNICATION, AUDIO_CONTENT_TYPE_SPEECH, group_id,
+                 AUDIO_SOURCE_VOICE_COMMUNICATION);
+  SyncOnMainLoop();
+  Mock::VerifyAndClearExpectations(&mock_state_machine_);
+  Mock::VerifyAndClearExpectations(mock_le_audio_source_hal_client_);
+  Mock::VerifyAndClearExpectations(mock_le_audio_sink_hal_client_);
+
+  // This models the vendor HAL accepting but not forwarding the zero-track update.
+  LocalAudioSinkSuspend();
+  UpdateLocalSourceMetadata(AUDIO_USAGE_MEDIA, AUDIO_CONTENT_TYPE_MUSIC);
+  SyncOnMainLoop();
+  ASSERT_TRUE(AudioContextTypeManager::Get()->IsInVoip());
+  Mock::VerifyAndClearExpectations(&mock_state_machine_);
+  Mock::VerifyAndClearExpectations(mock_le_audio_source_hal_client_);
+
+  EXPECT_CALL(mock_state_machine_, StopStream(_)).Times(1);
+  EXPECT_CALL(mock_state_machine_, ConfigureStream(_, LeAudioContextType::MEDIA, _, _, _))
+          .Times(1);
+  EXPECT_CALL(*mock_le_audio_source_hal_client_, SuspendedForReconfiguration()).Times(1);
+  EXPECT_CALL(*mock_le_audio_source_hal_client_, CancelStreamingRequest()).Times(1);
+  EXPECT_CALL(*mock_le_audio_source_hal_client_, ReconfigurationComplete()).Times(1);
+  fake_osi_alarm_expired(fake_osi_alarm_set_on_mloop_);
+  SyncOnMainLoop();
+
+  EXPECT_FALSE(AudioContextTypeManager::Get()->IsInVoip());
+  EXPECT_EQ(streaming_groups.at(group_id)->GetConfigurationContextType(), LeAudioContextType::MEDIA);
+}
+
+TEST_F(UnicastTest, MediaResumeReleasesUnusedConversationAndWaitsForAvailability) {
+  constexpr int group_id = 1;
+  TestSetupRemoteDevices(group_id);
+  StartStreaming(AUDIO_USAGE_MEDIA, AUDIO_CONTENT_TYPE_MUSIC, group_id);
+  UpdateLocalSourceMetadata(AUDIO_USAGE_VOICE_COMMUNICATION, AUDIO_CONTENT_TYPE_SPEECH, true);
+  SyncOnMainLoop();
+  Mock::VerifyAndClearExpectations(mock_le_audio_source_hal_client_);
+  LocalAudioSourceResume();
+  auto* group = streaming_groups.at(group_id);
+  ASSERT_EQ(group->GetConfigurationContextType(), LeAudioContextType::CONVERSATIONAL);
+
+  const auto voice_sink = LeAudioContextType::UNSPECIFIED | LeAudioContextType::CONVERSATIONAL |
+                          LeAudioContextType::RINGTONE;
+  const auto voice_source = LeAudioContextType::UNSPECIFIED | LeAudioContextType::CONVERSATIONAL;
+  InjectAvailableContextTypes(GetTestAddress(0), 1, voice_sink, voice_source);
+  InjectAvailableContextTypes(GetTestAddress(1), 2, voice_sink, voice_source);
+
+  // A voice playback session with an idle recorder must keep the conversation.
+  EXPECT_CALL(mock_state_machine_, StopStream(_)).Times(0);
+  LocalAudioSourceResume();
+  Mock::VerifyAndClearExpectations(&mock_state_machine_);
+
+  // The reconfiguration guard stores the new metadata while the recording side is still idle.
+  UpdateLocalSourceMetadata(AUDIO_USAGE_MEDIA, AUDIO_CONTENT_TYPE_MUSIC);
+  SyncOnMainLoop();
+  ASSERT_FALSE(AudioContextTypeManager::Get()->IsInVoip());
+  ASSERT_TRUE(group->IsStreaming());
+  Mock::VerifyAndClearExpectations(mock_le_audio_source_hal_client_);
+
+  EXPECT_CALL(mock_state_machine_, StopStream(group)).Times(1);
+  EXPECT_CALL(mock_state_machine_, ConfigureStream(_, LeAudioContextType::MEDIA, _, _, _)).Times(0);
+  EXPECT_CALL(mock_state_machine_, StartStream(_, LeAudioContextType::MEDIA, _, _)).Times(0);
+  LocalAudioSourceResume(false, true);
+  ASSERT_FALSE(group->IsStreaming());
+  LocalAudioSourceResume(false, true);
+  Mock::VerifyAndClearExpectations(&mock_state_machine_);
+
+  InjectAvailableContextTypes(GetTestAddress(0), 1, voice_sink | LeAudioContextType::MEDIA,
+                              voice_source);
+  InjectAvailableContextTypes(GetTestAddress(1), 2, voice_sink | LeAudioContextType::MEDIA,
+                              voice_source);
+  EXPECT_CALL(mock_state_machine_, StartStream(group, LeAudioContextType::MEDIA, _, _)).Times(1);
+  LocalAudioSourceResume();
+  ASSERT_EQ(group->stream_conf.stream_params.sink.stream_config.sampling_frequency_hz, 48000u);
+  TestAudioDataTransfer(group_id, 2, 0, 1920);
+}
+
+TEST_F(UnicastTest, HostEncodersUseNegotiatedSinkAfterCall) {
+  constexpr int group_id = 1;
+  TestSetupRemoteDevices(group_id);
+  StartStreaming(AUDIO_USAGE_MEDIA, AUDIO_CONTENT_TYPE_MUSIC, group_id);
+  auto* group = streaming_groups.at(group_id);
+  const auto media_config = group->stream_conf.conf;
+  const auto media_params = group->stream_conf.stream_params.sink;
+  ASSERT_EQ(media_params.stream_config.sampling_frequency_hz, 48000u);
+
+  UpdateLocalSourceMetadata(AUDIO_USAGE_VOICE_COMMUNICATION, AUDIO_CONTENT_TYPE_SPEECH, true);
+  SyncOnMainLoop();
+  Mock::VerifyAndClearExpectations(mock_le_audio_source_hal_client_);
+  stay_at_qos_config_in_start_stream = true;
+  LocalAudioSourceResume(false);
+  ASSERT_EQ(group->GetConfigurationContextType(), LeAudioContextType::CONVERSATIONAL);
+  ASSERT_NE(group->stream_conf.stream_params.sink.stream_config.sampling_frequency_hz, 48000u);
+
+  // Model the group completing media negotiation while the session still caches the call codec.
+  // The callback must initialize both encoders with the configuration that governs the packets.
+  group->stream_conf.conf = media_config;
+  group->stream_conf.stream_params.sink = media_params;
+  std::vector<uint32_t> encoder_rates;
+  MockCodecInterface::RegisterMockInstanceHook([&](MockCodecInterface* mock, bool destroyed) {
+    if (!destroyed) {
+      EXPECT_CALL(*mock, InitEncoder(_, _))
+              .WillOnce([&](const LeAudioCodecConfiguration&, const LeAudioCodecConfiguration& codec) {
+                encoder_rates.push_back(codec.sample_rate);
+                return CodecInterface::Status::STATUS_OK;
+              });
+    }
+  });
+  do_in_main_thread(base::BindOnce(
+          [](int group_id, LeAudioGroupStateMachine::Callbacks* callbacks) {
+            callbacks->StatusReportCb(group_id, GroupStreamStatus::STREAMING);
+          },
+          group_id, base::Unretained(state_machine_callbacks_)));
+  SyncOnMainLoop();
+  MockCodecInterface::ClearMockInstanceHookList();
+  EXPECT_THAT(encoder_rates, ::testing::ElementsAre(48000u, 48000u));
 }
 
 TEST_F(UnicastTest, EmptyLocalSinkMetadataDuringLocalSourceStream) {

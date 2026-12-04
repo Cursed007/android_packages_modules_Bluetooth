@@ -104,11 +104,6 @@ static RawAddress GetTestAddress(uint8_t index) {
   return RawAddress(bytes);
 }
 
-::testing::MockFunction<tGATT_STATUS(tGATT_IF gatt_if, const RawAddress& bd_addr,
-                                     tGATT_SUBRATE_MODE subrate_mode, uint16_t subrate_max,
-                                     uint16_t subrate_min, uint16_t cont_num)>
-        leConnectionUpdateSubrateConfigMock;
-
 class LeAudioDevicesTest : public Test {
 protected:
   void SetUp() override {
@@ -2710,7 +2705,7 @@ protected:
     bluetooth::manager::SetMockBtmInterface(&btm_interface_);
 
     test::mock::stack_le_connection::leConnectionUpdateSubrateConfig.body =
-            [](tGATT_IF gatt_if, const RawAddress& bd_addr, tGATT_SUBRATE_MODE subrate_mode,
+            [this](tGATT_IF gatt_if, const RawAddress& bd_addr, tGATT_SUBRATE_MODE subrate_mode,
                uint16_t subrate_max, uint16_t subrate_min, uint16_t cont_num) {
               return leConnectionUpdateSubrateConfigMock.Call(gatt_if, bd_addr, subrate_mode,
                                                               subrate_max, subrate_min, cont_num);
@@ -2738,6 +2733,10 @@ protected:
     bluetooth::manager::SetMockBtmInterface(nullptr);
   }
 
+  ::testing::MockFunction<tGATT_STATUS(tGATT_IF gatt_if, const RawAddress& bd_addr,
+                                       tGATT_SUBRATE_MODE subrate_mode, uint16_t subrate_max,
+                                       uint16_t subrate_min, uint16_t cont_num)>
+          leConnectionUpdateSubrateConfigMock;
   LeAudioDevice* device_ = nullptr;
   gatt::MockBtaGattInterface gatt_interface_;
   bluetooth::manager::MockBtmInterface btm_interface_;
