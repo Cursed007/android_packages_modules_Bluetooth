@@ -17,6 +17,7 @@
  #pragma once
 
  #include <cstdint>
+ #include <memory>
  #include <vector>
 
  #include "bluetooth/types/uuid.h"
@@ -39,6 +40,6 @@
    virtual void Cleanup() = 0;
  };
 
- VapServer* GetVapServer();
+ std::shared_ptr<VapServer> GetVapServer();
  }  // namespace vap
  }  // namespace bluetooth
